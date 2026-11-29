@@ -121,6 +121,16 @@ function build(opts) {
   const lang = opts.lang === 'ar' ? 'Arabic' : 'English';
   push('LANGUAGE', ['Answer in ' + lang + '. This is not optional, even if the app is showing the other language.']);
 
+  // The same rule the router enforces, restated for the model, because the
+  // model writes the words and can still contradict the label. If the
+  // traveller says they cannot read English, never promise "no English
+  // needed" and then answer in English — that was a real, recorded failure.
+  push('LANGUAGE INTENT', [
+    'If the traveller says they cannot read or understand English, answer in Arabic.',
+    'Never say that English is not needed and then answer in English.',
+    'If a term must appear in English (a sign, a desk name), give it in Arabic first, then the English word in brackets.'
+  ]);
+
   const ctx = opts.context || {};
   const facts = [];
   if (ctx.airportName) facts.push('Airport: ' + ctx.airportName);

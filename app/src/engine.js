@@ -62,8 +62,41 @@ function normalize(s) {
   return out;
 }
 
+// Reading intent comes BEFORE script detection.
+//
+// A traveller who writes in English but says they cannot read English must be
+// answered in Arabic. Keying only on the script of the message obeys the rule
+// "reply in the language they wrote" and still fails the person, because it
+// measures the language WRITTEN instead of the language UNDERSTOOD. At a Saudi
+// airport those are frequently different: a traveller may type one sentence in
+// English (or use a phone keyboard helper) and still be unable to read a reply.
+//
+// This check runs first and overrides. It is deliberately narrow: it fires
+// only on an explicit statement of inability to read/understand English, never
+// on a guess from a name, an age or a nationality.
+const CANNOT_READ_EN = [
+  /\b(i|we)\s+(do\s+not|don't|dont|can\s*not|can't|cant|really\s+don't)\s+(read|understand|speak)\s+(much\s+)?english\b/i,
+  /\b(i\s+am|i'm|im)\s+not\s+(good\s+at|comfortable\s+with)\s+english\b/i,
+  /\bno\s+english\b/i,
+  /\benglish\s+is\s+(weak|bad|poor|not\s+good)\b/i,
+  /\bmy\s+english\s+is\s+(weak|bad|poor|not\s+good|limited)\b/i,
+  /\b(i\s+)?(cannot|can't|cant|don't|dont)\s+(read|understand)\s+(the\s+)?(english|signs|labels|letters)\b/i,
+  /\bnot\s+understand\s+english\b/i
+];
+
+function saysCannotReadEnglish(message) {
+  const text = String(message || '');
+  // If the message is itself in Arabic, script detection already answers
+  // Arabic; the guard exists for English-written messages.
+  if (AR_LETTERS.test(text)) return false;
+  return CANNOT_READ_EN.some((re) => re.test(text));
+}
+
 function detectLanguage(message, fallback) {
   const text = String(message || '');
+  // Reading intent first: a stated inability to read English wins over the
+  // script the message happens to be typed in.
+  if (saysCannotReadEnglish(text)) return 'ar';
   // The language the traveller picked in the UI is the default. Only override
   // it when the message is clearly in the other language — writing "hello"
   // while Arabic is selected must NOT switch the whole app to English.
@@ -1168,6 +1201,7 @@ function recordTicketInHistory(session, fields, lang) {
 module.exports = {
   generateReply,
   detectLanguage,
+  saysCannotReadEnglish,
   detectAirport,
   detectOtherAirport,
   detectMinutes,
