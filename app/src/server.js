@@ -723,7 +723,11 @@ async function handle(req, res) {
       profile,
       session: seeded,
       settings,
-      weather: weatherReport
+      weather: weatherReport,
+      // Facts the engine cannot know on its own: what this message said, and
+      // whether the board answered. Both only matter on a gate question.
+      gateFlight: detectFlight(message) || null,
+      boardUnavailable: !!(live && !live.ok && BOARD_UNAVAILABLE.has(live.code))
     });
 
     // --- who answers this turn? One log line, always. -----------------------

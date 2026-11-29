@@ -751,6 +751,12 @@ function generateReply(state) {
   // the words here never claim a position the map does not pin.
   if (intent !== 'gatechange' && !session.awaitingGate && gatemap.isGateQuestion(message)) {
     assumeDammam(session);
+    // The server hands us the flight it read from THIS message, and whether the
+    // board could be reached. Without it, this branch can only answer from the
+    // session — which on turn one is empty — and that is exactly how the
+    // traveller got "tell me your flight number" after typing it.
+    if (state.gateFlight) session.flight = session.flight || state.gateFlight;
+    if (state.boardUnavailable) session.boardUnavailable = true;
     const gate = session.gate;
     const hit = gate && session.airport === 'ruh' ? gatemap.findRiyadhGate(gate) : null;
     let body;

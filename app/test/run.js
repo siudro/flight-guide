@@ -708,3 +708,39 @@ test('a board that refuses us produces a different answer, not the same one', ()
   assert.ok(/SV1234/.test(text), 'must name the flight it already holds');
   assert.ok(/departure screen/i.test(text));
 });
+
+console.log('\nthe gate answer is grounded, on turn one and every turn after');
+
+// REGRESSION, 24 Nov 2026 (e771119 "gate map, voice, weather, flight alerts").
+// That commit added an early branch in the engine that answers "where is my
+// gate?" and RETURNS. Before it, the turn fell through the normal flow and the
+// next turn had live data. After it, the word "gate" answered from whatever was
+// already on the session and skipped the board entirely — so a traveller who
+// typed their flight number got "I do not know your gate yet".
+// These lock the two ways back into that state.
+test('a gate answer is never written from an empty session', () => {
+  const { generateReply } = require('../src/engine');
+  const S = sanitize({});
+  // An empty session, but the server has already told the engine what the
+  // message said and that the board could not be reached. That is the turn-1
+  // situation; the engine must not fall back to asking for the flight.
+  const r = generateReply({
+    message: 'my flight is SV1125, where is my gate?', lang: 'en', langLocked: false,
+    profile: 'adult', session: {}, settings: S,
+    gateFlight: 'SV1125', boardUnavailable: true
+  });
+  const text = r.messages.map((m) => m.text).join(' ');
+  assert.ok(!/tell me the gate or your flight number/i.test(text),
+    'must not ask for a flight number the message already contains');
+  assert.ok(/SV1125/.test(text), 'must name the flight it was given');
+});
+
+test('the gate question parses the flight before the engine runs', () => {
+  const src = require('fs').readFileSync(__dirname + '/../src/server.js', 'utf8');
+  const parse = src.indexOf('const flightNo = session.flight');
+  const engine = src.indexOf('const result = generateReply({');
+  assert.ok(parse > -1, 'turn one parses the flight from the message');
+  assert.ok(parse < engine, 'and does it before the engine writes the reply');
+  const air = src.indexOf('const airportInMessage = detectAirportInMessage(message)');
+  assert.ok(air > -1 && air < engine, 'turn one also parses the airport from the message');
+});
