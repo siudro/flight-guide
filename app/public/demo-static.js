@@ -18,20 +18,31 @@
     if (!m) return null;
     var STOP = ['TO','AT','IN','ON','OF','BY','OR','IS','IT','MY','NO','SO','UP','GO'];
     if (STOP.indexOf(m[1]) !== -1) return null;
-    return m[1] + m[2];
+    // Keep the carrier: "F3453" is airline F3, flight 453 — the same digits as
+    // another airline's 453, and NOT the same flight.
+    return { code: m[1], number: m[2], raw: m[1] + m[2] };
   }
 
-  function lookup(flight) {
-    if (!flight || !DEMO.flights) return null;
-    var num = String(flight).replace(/[^0-9]/g, '');
-    for (var i = 0; i < DEMO.flights.length; i++) {
-      if (String(DEMO.flights[i].flight) === num) return DEMO.flights[i];
+  function lookup(want) {
+    if (!want || !DEMO.flights) return null;
+    var num = String(want.number || want).replace(/[^0-9]/g, '');
+    var code = want.code ? String(want.code).toUpperCase() : null;
+    var sameNumber = DEMO.flights.filter(function (f) { return String(f.flight) === num; });
+    if (!sameNumber.length) return null;
+    if (code) {
+      var exact = sameNumber.filter(function (f) { return String(f.code || '').toUpperCase() === code; });
+      if (exact.length) return exact[0];
     }
-    return null;
+    return sameNumber[0];
   }
 
-  function answer(message) {
+  function answer(message, mem) {
     var msg = norm(message), flight = findFlight(message), out = [];
+    // One owner for the memory: a flight named here replaces it, anything else
+    // falls back to the flight from an earlier turn. Keeping this inside
+    // answer() means the fetch handler and a direct call behave the same.
+    if (flight && mem) mem.flight = flight;
+    if (!flight && mem && mem.flight) flight = mem.flight;
     if (flight) {
       var f = lookup(flight);
       if (f) {
@@ -46,7 +57,7 @@
         out.push(line);
         out.push('Always confirm on the departure screen. Staff have the final word.');
       } else {
-        out.push('I do not have ' + flight + ' in the feed snapshot this demo was built with.');
+        out.push('I do not have ' + (flight.raw || flight) + ' in the feed snapshot this demo was built with.');
         out.push('Read the gate from the departure screen, or ask a member of staff.');
       }
       return out;
@@ -71,6 +82,24 @@
       out.push('Tell me your flight number and I will show you the gate and check-in counters from the feed snapshot.');
       return out;
     }
+    // "where is my gate?" with no flight known yet. Answered as a gate
+    // question, not with the generic contents list — this is the sentence that
+    // read as the app being dumb.
+    if (/where.*gate|which gate|my gate|وين بوابت|بوابتي|اين بوابتي/.test(msg)) {
+      if (mem && mem.flight) {
+        out.push('I have your flight ' + mem.flight.raw + ' but this demo snapshot has no gate for it yet.');
+        out.push('Your gate is on your boarding pass and on the nearest departure screen.');
+        return out;
+      }
+      out.push('Your gate is the numbered door on your boarding pass. Tell me your flight number (like F3453) and I will find the gate in this snapshot.');
+      out.push('Or read it straight off the nearest departure screen — that is always the newest answer.');
+      return out;
+    }
+    if (/what is a gate|what does gate mean|meaning of gate|وش يعني|ايش يعني|معنى/.test(msg)) {
+      out.push('A gate is the numbered door your plane leaves from. Yours is printed on your boarding pass and shown on the departure screens.');
+      out.push('Find the number, follow the overhead "Gates" signs, and check the nearest screen once more before you sit down.');
+      return out;
+    }
     out.push('Tell me your flight number and I will show you the gate from the feed snapshot.');
     out.push('Or ask about any step: ' + STAGES.join(', ') + '.');
     return out;
@@ -83,13 +112,28 @@
     }));
   }
 
+  // Conversation memory. Without it the demo was stateless: "my flight is
+  // SV1125" then "where is my gate?" answered "tell me your flight number",
+  // because the second message carries no flight number of its own. The real
+  // server keeps this on the session; the demo has to keep it too.
+  var MEM = { bySession: {} };
+  function sessionFor(id) {
+    if (!MEM.bySession[id]) MEM.bySession[id] = { flight: null, lastAt: 0 };
+    return MEM.bySession[id];
+  }
+
   window.fetch = function (input, init) {
     var url = typeof input === 'string' ? input : (input && input.url) || '';
     if (url.indexOf('/api/chat') !== -1) {
       var body = {};
       try { body = JSON.parse((init && init.body) || '{}'); } catch (_) {}
-      var replies = answer(body.message || '');
       var sid = body.sessionId || ('demo-' + Math.random().toString(36).slice(2, 10));
+      var mem = sessionFor(sid);
+      // A flight number typed in ANY earlier message stays known, exactly as it
+      // does on the server. A new one in this message replaces it.
+      var said = findFlight(body.message || '');
+      if (said) mem.flight = said;
+      var replies = answer(body.message || '', mem);
       return new Promise(function (resolve) {
         setTimeout(function () {
           resolve(new Response(JSON.stringify({

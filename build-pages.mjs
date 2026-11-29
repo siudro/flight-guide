@@ -18,6 +18,10 @@ const FEED = 'https://kfia.sa/api/aodb/flights?arr_dep=D';
 function shape(f) {
   const out = {
     flight: f.FL_NUMBER ? String(f.FL_NUMBER).trim() : null,
+    // The carrier code (F3, XY, SV) is what a traveller types as "F3453".
+    // Without it the demo had to match on digits alone, and F3 flight 453 was
+    // unfindable, or matched another airline's 453.
+    code: f.AIRLINE ? String(f.AIRLINE).trim().toUpperCase() : null,
     airline: f.AIRLINE_DESCR || f.AIRLINE || null,
     destination: f.ROUTING_ENG || f.ROUTING || null,
     terminal: f.TERMINAL || null,
@@ -44,7 +48,11 @@ async function snapshot() {
     });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const json = await res.json();
+    // The endpoint is asked for departures but returns both directions
+    // (371 D / 352 A on 2026-11-29). An arrival row in a departures demo is
+    // simply wrong information, so filter before slicing.
     const flights = (json.FLIGHTS || [])
+      .filter((f) => f.ARR_DEP === 'D')
       .filter((f) => f.GATE_1 || f.FL_STATUS_1)
       .slice(0, 40)
       .map(shape);
@@ -93,13 +101,20 @@ async function main() {
   await writeFile(idxPath, idx);
   await writeFile(path.join(OUT, '.nojekyll'), '');
 
-  // Pages is configured as branch=main, path=/, so what it serves is whatever
-  // sits at the repo root. Copying the build there (plus a root index.html and
-  // .nojekyll) is what replaces the rendered README with the actual app.
-  for (const f of ['app.css', 'chat.js', 'demo-static.js', 'favicon.svg', 'index.html']) {
-    await cp(path.join(OUT, f), path.join(ROOT, f));
-  }
-  await writeFile(path.join(ROOT, '.nojekyll'), '');
+  // DELIBERATELY NOT COPIED TO THE REPO ROOT.
+  //
+  // This used to write index.html, app.css, chat.js and .nojekyll into the
+  // repo root, because Pages (legacy mode, branch=main, path=/) served
+  // whatever sat there. Traffic was the wrong thing to optimise for: a root
+  // index.html is also the exact signal Railway uses to decide a project is a
+  // static site, so it stopped building app/Dockerfile and served the demo
+  // instead of the real server (see 8259590). Two hosts fighting over one
+  // directory is how the app ended up broken on both.
+  //
+  // The output now stays in _site/ and .github/workflows/pages.yml uploads it
+  // as a Pages artifact. Nothing lands at the root, so Railway's Dockerfile
+  // path is the only signal it sees.
+  await writeFile(path.join(OUT, '.nojekyll'), '');
   console.log('built', OUT, '| flights', flights.length, '| date', builtAt);
 }
 
