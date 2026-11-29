@@ -201,4 +201,6 @@ Covers onboarding-before-advice, the six-stage order, per-profile wording, Arabi
 
 ## Scope boundary
 
-Not handled, by design: rebooking, refunds, baggage claims, pricing, visa or immigration advice, tourism recommendations. Flight status is **simulated** — the map is not live indoor GPS, and the traveller is always told to confirm the gate on the departure screens.
+Not handled, by design: rebooking, refunds, baggage claims, pricing, visa or immigration advice, tourism recommendations.
+
+Flight status is **live at Dammam** — read from the airport's own departures board on every gate question, whether or not a model key is configured. Riyadh and Jeddah publish the same feed behind a Cloudflare bot challenge; the app attempts it and, when refused, says the board is unreachable and sends the traveller to the departure screen. The map is not live indoor GPS, and the traveller is always told to confirm the gate on the departure screens.

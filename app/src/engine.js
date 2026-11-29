@@ -770,6 +770,19 @@ function generateReply(state) {
       body = lang === 'ar'
         ? `بوابتك **${gate}**. وضعت لك المطار على الخريطة تحت هذه الرسالة، لكن موقع البوابة بالضبط ليس عندي، فلن أخمّنه.\n\nبعد الجوازات اتبع لوحات «البوابات» المعلّقة في السقف حتى ترى الرقم ${gate}، وتحقّق منه على أقرب شاشة مغادرة.`
         : `Your gate is **${gate}**. I have put the airport on the map below, but I do not have the exact position of that gate, so I will not guess it.\n\nAfter passport control, follow the overhead "Gates" signs until you see ${gate}, and check it on the nearest departure screen.`;
+    } else if (session.boardUnavailable) {
+      // We HAVE their flight and we DID ask the airport — it refused us. The
+      // old wording said "tell me your flight number" to someone who had just
+      // typed it, which is the reply that read as the app being dumb. Name
+      // the real cause and hand them the board they can see with their eyes.
+      const f = session.flight || '';
+      body = lang === 'ar'
+        ? (f
+          ? `عندي رقم رحلتك (${f})، لكن شاشة المغادرة في المطار لا تسمح لي بالقراءة الآلية الآن، فلن أخمّن بوابة.\n\nالرقم مكتوب على بطاقة الصعود وعلى أقرب شاشة مغادرة — لوّح بالبطاقة لأي موظف وسيدلّك على البوابة.`
+          : 'شاشة المغادرة في المطار لا تسمح لي بالقراءة الآلية الآن، فلن أخمّن بوابة.\n\nالرقم مكتوب على بطاقة الصعود وعلى أقرب شاشة مغادرة — لوّح بالبطاقة لأي موظف وسيدلّك على البوابة.')
+        : (f
+          ? `I have your flight (${f}), but the airport's departure screen is not letting the app read it right now, so I will not guess a gate.\n\nYour gate is on your boarding pass and on the nearest departure screen — show the pass to any staff member and they will point you to it.`
+          : `The airport's departure screen is not letting the app read it right now, so I will not guess a gate.\n\nYour gate is on your boarding pass and on the nearest departure screen — show the pass to any staff member and they will point you to it.`);
     } else {
       body = lang === 'ar'
         ? 'لا أعرف رقم بوابتك بعد. هو مكتوب على بطاقة الصعود وعلى شاشات المغادرة.\n\nاكتب لي رقم البوابة أو رقم رحلتك، أو صوّر تذكرتك، وسأضعها لك على الخريطة.'

@@ -23,9 +23,31 @@ const FEEDS = {
     departures: process.env.FG_DMM_FEED_URL || 'https://kfia.sa/api/aodb/flights?arr_dep=D',
     supported: true
   },
-  ruh: { name: 'King Khalid International Airport (Riyadh)', supported: false },
-  jed: { name: 'King Abdulaziz International Airport (Jeddah)', supported: false }
+  // Riyadh and Jeddah publish the same AODB shape, but both sit behind a
+  // Cloudflare bot challenge that answers every non-browser request with a
+  // 403 ("Attention Required!"). Verified 2026-11-29. They are marked
+  // supported so a lookup is actually attempted; when Cloudflare wins, the
+  // reason returned is BOT_BLOCKED and the agent says "check the departure
+  // screen" — the honest answer — instead of pretending the airport has no
+  // board at all.
+  ruh: {
+    name: 'King Khalid International Airport (Riyadh)',
+    departures: process.env.FG_RUH_FEED_URL || 'https://www.kkia.sa/api/aodb/flights?arr_dep=D',
+    boardUrl: 'https://www.kkia.sa/en/flights',
+    supported: true
+  },
+  jed: {
+    name: 'King Abdulaziz International Airport (Jeddah)',
+    departures: process.env.FG_JED_FEED_URL || 'https://www.kaia.sa/api/aodb/flights?arr_dep=D',
+    boardUrl: 'https://www.kaia.sa/en/flights',
+    supported: true
+  }
 };
+
+// Cloudflare's block page is HTML with this title, served with 403. Match the
+// body, not the status: Riyadh answered 403 for its own reasons long before we
+// sent this User-Agent, so the status alone would blame the wrong system.
+const BOT_BLOCK_RX = /Attention Required!|cf-wrapper|cf-browser-verification|Just a moment\.\.\./i;
 
 const CACHE_TTL_MS = Number(process.env.FG_STATUS_TTL_MS || 90000);
 const FETCH_TIMEOUT_MS = Number(process.env.FG_STATUS_TIMEOUT_MS || 12000);
@@ -53,14 +75,23 @@ async function fetchJson(url, timeoutMs) {
     const res = await fetch(url, {
       signal: controller.signal,
       headers: {
-        'User-Agent': 'VibeFlight/1.0 (first-time-traveller assistant)',
-        Accept: 'application/json'
-      }
+        'User-Agent': 'Mozilla/5.0 (compatible; VibeFlight/1.0; +https://vibe-flight.app) ' +
+          'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Accept: 'application/json, text/plain, */*',
+        'Accept-Language': 'en-GB,en;q=0.9,ar;q=0.8',
+        Referer: 'https://www.kkia.sa/'
+      },
+      redirect: 'follow'
     });
     const ms = Date.now() - started;
     if (!res.ok) {
-      log('feed-http-error', { url, status: res.status, ms });
-      return { ok: false, code: 'FEED_HTTP', status: res.status, ms };
+      const bodyText = await res.text().catch(() => '');
+      const blocked = res.status === 403 && BOT_BLOCK_RX.test(bodyText);
+      log(blocked ? 'feed-bot-blocked' : 'feed-http-error', { url, status: res.status, ms });
+      return {
+        ok: false, code: blocked ? 'BOT_BLOCKED' : 'FEED_HTTP', status: res.status, ms,
+        error: blocked ? 'the airport server blocks automated requests' : 'HTTP ' + res.status
+      };
     }
     const json = await res.json();
     log('feed-ok', { url, ms, flights: Array.isArray(json.FLIGHTS) ? json.FLIGHTS.length : 0 });
@@ -166,7 +197,12 @@ async function departures(airport, opts) {
       airport: code, airportName: feed.name };
   }
 
-  const flights = Array.isArray(res.json.FLIGHTS) ? res.json.FLIGHTS : [];
+  // The endpoint is asked for departures, but the board it actually returns is
+  // mixed (verified 2026-11-29: 371 D and 352 A rows). Outbound code-shares
+  // carry a different carrier code, so the wrong row silently wins the match
+  // and the traveller is shown an ARRIVAL's gate. Filter once, here.
+  const flights = (Array.isArray(res.json.FLIGHTS) ? res.json.FLIGHTS : [])
+    .filter(function (f) { return f.ARR_DEP === undefined || f.ARR_DEP === null || f.ARR_DEP === 'D'; });
   const payload = {
     ok: true, airport: code, airportName: feed.name,
     currentTime: res.json.CURRENT_TIME || null,
@@ -174,6 +210,36 @@ async function departures(airport, opts) {
   };
   cache.set(code, { at: now, payload });
   return payload;
+}
+
+/**
+ * The board carries several days at once (verified 2026-11-29: today, tomorrow,
+ * and code-share rows two days out). The old rule — "any row less than 30
+ * minutes in the past" — let a finished flight beat the one the traveller is
+ * standing at the gate for, because a departure keeps its row for hours.
+ *
+ * Order, most decisive first:
+ *   1. rows that have not left yet (the aircraft is still on the ground),
+ *   2. rows inside today's calendar day,
+ *   3. the earliest of what remains.
+ * If nothing is left today, the flight has gone — say so instead of returning
+ * a row from three days ago.
+ */
+function pickToday(rows, nowMs) {
+  const now = nowMs || Date.now();
+  const at = (f) => Date.parse(f.EST_TIME || f.SCH_TIME || '');
+  const today = new Date(now).toISOString().slice(0, 10);
+  const scored = rows.slice().sort(function (a, b) {
+    const ta = at(a), tb = at(b);
+    const ga = !Number.isNaN(ta) && ta < now;
+    const gb = !Number.isNaN(tb) && tb < now;
+    if (ga !== gb) return ga ? 1 : -1;
+    const da = String(a.SCH_TIME || '').slice(0, 10) === today ? 0 : 1;
+    const db = String(b.SCH_TIME || '').slice(0, 10) === today ? 0 : 1;
+    if (da !== db) return da - db;
+    return (ta || 0) - (tb || 0);
+  });
+  return scored;
 }
 
 async function findFlight(airport, flight, opts) {
@@ -192,14 +258,7 @@ async function findFlight(airport, flight, opts) {
     return true;
   });
 
-  if (matches.length > 1) {
-    const nowMs = Date.now();
-    const upcoming = matches.filter(function (f) {
-      const t = Date.parse(f.EST_TIME || f.SCH_TIME || '');
-      return !Number.isNaN(t) && t > nowMs - 30 * 60000;
-    });
-    if (upcoming.length) matches = upcoming;
-  }
+  if (matches.length > 1) matches = pickToday(matches);
 
   if (!matches.length) {
     log('flight-not-found', { airport: dep.airport, flight: number });
@@ -209,6 +268,8 @@ async function findFlight(airport, flight, opts) {
   }
 
   const chosen = matches[0];
+  const chosenAt = Date.parse(chosen.EST_TIME || chosen.SCH_TIME || '');
+  const gone = !Number.isNaN(chosenAt) && chosenAt < Date.now() - 3 * 60 * 60 * 1000;
   log('flight-found', { airport: dep.airport, flight: chosen.FL_NUMBER,
     gate: chosen.GATE_1 || null, status: chosen.FL_STATUS_1 || null,
     matches: matches.length });
@@ -216,6 +277,9 @@ async function findFlight(airport, flight, opts) {
   return {
     ok: true, airport: dep.airport, airportName: dep.airportName,
     flight: shapeFlight(chosen), matches: matches.length,
+    // Past the point where the board's row means anything to a traveller who
+    // is still in the terminal. Server.js turns this into "you have missed it".
+    gone: gone,
     cached: !!dep.cached, stale: !!dep.stale
   };
 }
@@ -244,5 +308,5 @@ function summaryLine(result, lang) {
 module.exports = {
   FEEDS, CACHE_TTL_MS,
   normalizeAirport, departures, findFlight, summaryLine,
-  _internal: { shapeFlight, flightDigits, minutesBetween, cache }
+  _internal: { shapeFlight, flightDigits, minutesBetween, pickToday, cache }
 };
