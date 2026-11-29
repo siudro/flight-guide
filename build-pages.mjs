@@ -12,7 +12,15 @@ import path from 'node:path';
 
 const ROOT = process.cwd();
 const PUB = path.join(ROOT, 'app', 'public');
-const OUT = path.join(ROOT, '_site');
+// `web/` is a folder GitHub Pages can serve directly with one dropdown
+// ("Deploy from a branch -> main -> /web"). No Actions workflow, no YAML,
+// nothing to install, and free on a public repo.
+//
+// It must NOT be `docs/` — that holds the WAICY submission evidence and the
+// iteration log. And it must NOT be the repo root: a root index.html makes
+// Railway think this is a static site and stop building the real server
+// (that is exactly what 8259590 had to undo).
+const OUT = path.join(ROOT, 'web');
 const FEED = 'https://kfia.sa/api/aodb/flights?arr_dep=D';
 
 function shape(f) {
@@ -50,13 +58,28 @@ async function snapshot() {
     const json = await res.json();
     // The endpoint is asked for departures but returns both directions
     // (371 D / 352 A on 2026-11-29). An arrival row in a departures demo is
-    // simply wrong information, so filter before slicing.
-    const flights = (json.FLIGHTS || [])
-      .filter((f) => f.ARR_DEP === 'D')
-      .filter((f) => f.GATE_1 || f.FL_STATUS_1)
-      .slice(0, 40)
-      .map(shape);
-    console.log('snapshot flights:', flights.length);
+    // simply wrong information, so filter it out.
+    const dep = (json.FLIGHTS || []).filter((f) => f.ARR_DEP === 'D');
+
+    // Keep the WHOLE board, not just the rows that happen to have a gate yet.
+    // Filtering to "has a gate or a status" kept only 26 of 371, so a traveller
+    // who typed a real flight number usually got "read it from the departure
+    // screen" — which reads as the app not knowing about their flight at all.
+    //
+    // Rows with a gate or a status are more useful, so they go first, but the
+    // rest are kept behind them: "I know your flight, no gate published yet"
+    // is a far better answer than "I do not have that flight".
+    const scored = dep.map((f) => {
+      const useful = (f.GATE_1 && String(f.GATE_1).trim()) || (f.FL_STATUS_1 && String(f.FL_STATUS_1).trim());
+      const t = Date.parse(f.EST_TIME || f.SCH_TIME || '');
+      const past = !Number.isNaN(t) && t < Date.now();
+      return { f, rank: (past ? 2 : 0) + (useful ? 0 : 1) };
+    }).sort((a, b) => a.rank - b.rank);
+
+    // Cap the payload: the whole board is ~370 rows and this ships inside the
+    // page. 300 covers a day's departures comfortably.
+    const flights = scored.slice(0, 300).map((x) => shape(x.f));
+    console.log('snapshot flights:', flights.length, 'of', dep.length, 'departures');
     return flights;
   } catch (err) {
     console.warn('feed unavailable, shipping empty snapshot:', err.message);
