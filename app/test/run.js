@@ -542,11 +542,15 @@ test('DMM is the default airport when nothing is stated', () => {
   );
 });
 
-test('only Dammam has a live feed', () => {
+test('every airport with a published board is attempted', () => {
+  // This used to assert ruh/jed were unsupported. That was true of the app,
+  // not of the airports: both publish the same AODB feed and both sit behind
+  // Cloudflare. Refusing locally meant never asking, and answering "your gate
+  // is on your boarding pass" to someone holding it.
   const status = require('../src/status');
   assert.strictEqual(status.FEEDS.dmm.supported, true);
-  assert.strictEqual(status.FEEDS.ruh.supported, false);
-  assert.strictEqual(status.FEEDS.jed.supported, false);
+  assert.strictEqual(status.FEEDS.ruh.supported, true);
+  assert.strictEqual(status.FEEDS.jed.supported, true);
 });
 
 console.log('\nshareable transcript');
@@ -575,3 +579,168 @@ if (failed) {
   for (const f of failures) console.error(`\n${f.name}\n${f.err.stack}`);
   process.exit(1);
 }
+
+console.log('\nboard rows and the live feed');
+
+// The board returns several days and both directions. These lock the two bugs
+// that made a gate question answer "I do not know your gate yet".
+const { pickToday } = status._internal;
+
+test('an arrival row never beats the traveller\'s own departure', () => {
+  // Same carrier+number. The arrival is TX-arrived hours ago; the traveller's
+  // flight leaves in an hour. Filtering by ARR_DEP happens at the source; here
+  // we prove the picker prefers the row still ahead of the clock.
+  const now = Date.parse('2026-11-29T19:00:00');
+  const rows = [
+    { SCH_TIME: '2026-11-29T14:00:00', EST_TIME: '2026-11-29T14:00:00', GATE_1: 'G23' },
+    { SCH_TIME: '2026-11-29T20:00:00', EST_TIME: '2026-11-29T20:00:00', GATE_1: 'G115' }
+  ];
+  assert.strictEqual(pickToday(rows, now)[0].GATE_1, 'G115');
+});
+
+test('a flight that already left loses to the next one on the same number', () => {
+  const now = Date.parse('2026-11-29T19:00:00');
+  const rows = [
+    { SCH_TIME: '2026-11-29T17:15:00', EST_TIME: '2026-11-29T17:15:00', GATE_1: 'G21A' },
+    { SCH_TIME: '2026-11-30T17:15:00', EST_TIME: '2026-11-30T17:15:00', GATE_1: null }
+  ];
+  assert.strictEqual(pickToday(rows, now)[0].SCH_TIME.slice(0, 10), '2026-11-30');
+});
+
+test('today wins over the code-share rows two days out', () => {
+  const now = Date.parse('2026-11-29T19:00:00');
+  const rows = [
+    { SCH_TIME: '2026-12-01T23:35:00', EST_TIME: '2026-12-01T23:35:00', GATE_1: null },
+    { SCH_TIME: '2026-11-29T23:35:00', EST_TIME: '2026-11-29T23:35:00', GATE_1: 'G25' }
+  ];
+  assert.strictEqual(pickToday(rows, now)[0].GATE_1, 'G25');
+});
+
+test('Riyadh and Jeddah are attempted, not refused locally', () => {
+  // They sit behind Cloudflare. Marking them unsupported meant the app never
+  // even asked, and answered as if those airports had no board at all.
+  assert.strictEqual(status.FEEDS.ruh.supported, true);
+  assert.strictEqual(status.FEEDS.jed.supported, true);
+});
+
+test('a Cloudflare block is BOT_BLOCKED, not a generic HTTP error', async () => {
+  // A real kkia.sa response, captured 2026-11-29 (403, 4543 bytes).
+  const http = require('http');
+  const srv = http.createServer((req, res) => {
+    res.writeHead(403, { 'Content-Type': 'text/html; charset=UTF-8' });
+    res.end('<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title></head>' +
+      '<body><div id="cf-wrapper">Sorry, you have been blocked</div></body></html>');
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const prev = status.FEEDS.ruh.departures;
+  status.FEEDS.ruh.departures = 'http://127.0.0.1:' + port + '/api/aodb/flights?arr_dep=D';
+  status._internal.cache.delete('ruh');
+  try {
+    const r = await status.findFlight('ruh', 'SV123');
+    assert.strictEqual(r.ok, false);
+    assert.strictEqual(r.code, 'BOT_BLOCKED');
+  } finally {
+    status.FEEDS.ruh.departures = prev;
+    status._internal.cache.delete('ruh');
+    srv.close();
+  }
+});
+
+test('a gate question at Riyadh never returns a Dammam gate', async () => {
+  const prev = status.FEEDS.ruh.departures;
+  status.FEEDS.ruh.departures = 'http://127.0.0.1:9/none';
+  status._internal.cache.delete('ruh');
+  try {
+    const r = await status.findFlight('ruh', 'SV123', { force: true });
+    assert.strictEqual(r.ok, false);
+    assert.notStrictEqual(r.code, 'NOT_SUPPORTED');
+  } finally {
+    status.FEEDS.ruh.departures = prev;
+    status._internal.cache.delete('ruh');
+  }
+});
+
+console.log('\nturn one consults the board before the words are written');
+
+// The ordering bug, locked structurally. The engine used to run BEFORE the
+// live lookup, so turn 1 — "my flight is X, where is my gate?" — answered
+// "I do not know your gate yet" while the gate was already in the response.
+// A full request test needs the airport's server; this asserts the source
+// order, which is the actual defect.
+test('the live lookup runs before generateReply, not after', () => {
+  const src = require('fs').readFileSync(__dirname + '/../src/server.js', 'utf8');
+  const lookup = src.indexOf('await status.findFlight(airportCode, flightForLookup)');
+  const seed = src.indexOf('const seeded = Object.assign({}, session)');
+  const engine = src.indexOf('const result = generateReply({');
+  assert.ok(lookup > -1, 'the grounding lookup exists');
+  assert.ok(lookup < seed, 'the board is asked before the engine is seeded');
+  assert.ok(seed < engine, 'the engine is seeded with the board result before it runs');
+});
+
+test('the live lookup is not inside the LLM-only branch', () => {
+  const src = require('fs').readFileSync(__dirname + '/../src/server.js', 'utf8');
+  const llmBranch = src.indexOf('if (cfg.enabled && cfg.apiKey) {');
+  const lookup = src.indexOf('await status.findFlight(airportCode, flightForLookup)');
+  assert.ok(lookup > -1 && lookup < llmBranch,
+    'a deployment with no provider key must still read the board');
+});
+
+test('turn one reads the flight and the airport from the message', () => {
+  // The engine has not run yet on turn 1, so the lookup has to parse it.
+  const { detectFlight } = require('../src/engine')._internal;
+  const { detectAirport } = require('../src/engine');
+  assert.strictEqual(detectFlight('my flight is SV1125, where is my gate?'), 'SV1125');
+  assert.strictEqual(detectAirport('I am at Riyadh airport'), 'ruh');
+  assert.strictEqual(detectAirport('أنا في مطار جدة'), 'jed');
+});
+
+test('a board that refuses us produces a different answer, not the same one', () => {
+  const { generateReply } = require('../src/engine');
+  const S = sanitize({});
+  const r = generateReply({
+    message: 'where is my gate?', lang: 'en', langLocked: false, profile: 'adult',
+    session: { airport: 'ruh', flight: 'SV1234', boardUnavailable: true }, settings: S
+  });
+  const text = r.messages.map((m) => m.text).join(' ');
+  assert.ok(!/Tell me the gate or your flight number/.test(text),
+    'must not ask for a flight number the traveller already gave');
+  assert.ok(/SV1234/.test(text), 'must name the flight it already holds');
+  assert.ok(/departure screen/i.test(text));
+});
+
+console.log('\nthe gate answer is grounded, on turn one and every turn after');
+
+// REGRESSION, 24 Nov 2026 (e771119 "gate map, voice, weather, flight alerts").
+// That commit added an early branch in the engine that answers "where is my
+// gate?" and RETURNS. Before it, the turn fell through the normal flow and the
+// next turn had live data. After it, the word "gate" answered from whatever was
+// already on the session and skipped the board entirely — so a traveller who
+// typed their flight number got "I do not know your gate yet".
+// These lock the two ways back into that state.
+test('a gate answer is never written from an empty session', () => {
+  const { generateReply } = require('../src/engine');
+  const S = sanitize({});
+  // An empty session, but the server has already told the engine what the
+  // message said and that the board could not be reached. That is the turn-1
+  // situation; the engine must not fall back to asking for the flight.
+  const r = generateReply({
+    message: 'my flight is SV1125, where is my gate?', lang: 'en', langLocked: false,
+    profile: 'adult', session: {}, settings: S,
+    gateFlight: 'SV1125', boardUnavailable: true
+  });
+  const text = r.messages.map((m) => m.text).join(' ');
+  assert.ok(!/tell me the gate or your flight number/i.test(text),
+    'must not ask for a flight number the message already contains');
+  assert.ok(/SV1125/.test(text), 'must name the flight it was given');
+});
+
+test('the gate question parses the flight before the engine runs', () => {
+  const src = require('fs').readFileSync(__dirname + '/../src/server.js', 'utf8');
+  const parse = src.indexOf('const flightNo = session.flight');
+  const engine = src.indexOf('const result = generateReply({');
+  assert.ok(parse > -1, 'turn one parses the flight from the message');
+  assert.ok(parse < engine, 'and does it before the engine writes the reply');
+  const air = src.indexOf('const airportInMessage = detectAirportInMessage(message)');
+  assert.ok(air > -1 && air < engine, 'turn one also parses the airport from the message');
+});

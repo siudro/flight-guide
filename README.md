@@ -78,10 +78,10 @@ It **asks before advising**. Four onboarding questions — which airport, which 
 
 This is a deliberate design decision, not a shortcoming to hide:
 
-- **Dammam** — verified end to end.
-- **Riyadh** — partially verified from the airport's own indoor map (35 real boarding gates, floors, customs and security levels).
-- **Jeddah** — procedure only. The app says so, every time, on every profile.
-- Flight status is **simulated**, not live. The agent never invents a gate, a floor, or a live departure time.
+- **Dammam** — verified end to end, with **live departures**. The app reads the airport's own board (`kfia.sa/api/aodb/flights`), so "where is my gate?" is answered from the real board: real gate, real status, real delay.
+- **Riyadh** — partially verified from the airport's own indoor map (35 real boarding gates, floors, customs and security levels). The departures feed exists at the same address but sits behind a **Cloudflare bot challenge**; the app attempts it, and when it is refused it says so and points at the departure screen. It never guesses.
+- **Jeddah** — same as Riyadh: procedure verified, live feed attempted and bot-blocked.
+- The app never invents a gate, a floor, or a live departure time. When the board is unreachable, the reply says the board is unreachable — it does not pretend the traveller never gave a flight number.
 
 One tested airport is worth more than three untested claims.
 
@@ -102,6 +102,9 @@ The `design/` prompt is the result of five real tests, not a first draft. The st
 | Replied in English to an Arabic message | Language made a mandatory rule, not a capability | ✅ retest in Arabic |
 | Ignored a stated inability to read English | If they say they cannot read English, reply in Arabic even if they wrote in English | ✅ retest in Arabic |
 | Three steps at once to a hurried traveller | For a hurrying passenger: the next step plus the one after — never more than three | ⏳ fix applied, not yet retested |
+
+| Gate question answered "I do not know your gate yet" while the gate was already fetched | The live lookup ran *after* the engine wrote the reply; it now runs first, and every airport is attempted | ✅ Dammam: live gate in the reply; Riyadh/Jeddah: honest "board is blocked" answer |
+| A flight typed on the first message never reached the board | Turn 1 now reads flight and airport from the message itself | ✅ covered by four regression tests |
 
 The failed replies are kept in the archive on purpose. The failure is the evidence.
 

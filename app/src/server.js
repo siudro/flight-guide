@@ -41,11 +41,20 @@ const envResult = env.load([
 
 const store = require('./store');
 const { generateReply, detectLanguage, detectAirport, recordTicketInHistory, normalizeTicketFields } = require('./engine');
+// Turning the words of the first message into the facts the board lookup
+// needs. The engine uses the same parser, so turn 1 and turn 5 cannot disagree.
+const engineInternals = require('./engine')._internal;
+const { detectFlight } = engineInternals;
+const detectAirportInMessage = engineInternals.detectAirport || detectAirport;
 const llm = require('./llm');
 const status = require('./status');
 const prompts = require('./prompts');
 const boot = require('./boot');
 const gatemap = require('./gatemap');
+
+// Board failures that mean "we asked and were refused", as opposed to "there is
+// nothing to ask". The engine says a different sentence for each.
+const BOARD_UNAVAILABLE = new Set(['BOT_BLOCKED', 'TIMEOUT', 'NETWORK', 'FEED_HTTP', 'PROVIDER_DOWN']);
 const voice = require('./voice');
 const weather = require('./weather');
 const watch = require('./watch');
@@ -550,7 +559,10 @@ async function handle(req, res) {
       const aCode = other ? other.code : (session.airport || detectAirport(message) ||
         (t0 && String(t0.airport || '').toLowerCase()) || 'dmm');
       let pre = null;
-      if (fNo && aCode === 'dmm') {
+      // Any airport that publishes a board, not only Dammam: the lookup itself
+      // returns NOT_SUPPORTED / BOT_BLOCKED when it cannot answer, and the
+      // engine has a reply for those two cases.
+      if (fNo && aCode) {
         try {
           pre = await status.findFlight(aCode, fNo);
           if (pre && pre.ok && pre.flight && pre.flight.gate && wantsGate) {
@@ -595,6 +607,113 @@ async function handle(req, res) {
     // writes the words; it cannot change what the engine decided, so a bad
     // model reply can never advance a stage, invent a gate, or drop the
     // "find staff" warning.
+    //
+    // ORDER MATTERS HERE, and this is the whole bug this block guards:
+    //   1. resolve the ticket and the airport,
+    //   2. ask the airport's board (always — a key is not required),
+    //   3. seed the engine with what the board said,
+    //   4. let the engine write the turn,
+    //   5. let the model rephrase it, if a model is configured.
+    // The old code did 4 before 2, then overwrote the session afterwards. The
+    // traveller got the pre-lookup words — "I do not know your gate yet" —
+    // while the gate sat in the response the whole time.
+    const ticket = ticketStore.get(sessionId) || null;
+    const sessionStatus = session.status || null;
+
+    // Declared here, read by the log lines below and reported in the response.
+    let live = null;
+    // A sequence number for the logs, not a fact about the turn. The engine
+    // bumps the real counter when it runs, so this is one more than the turns
+    // already spent — correct for `grounded turn N` either way.
+    let turnNo = (session && session.askedCount) || 0;
+    // undefined = not decided yet (rules-only turns decide after the LLM block).
+    let mapCard;
+
+    // --- ground the reply in the airport's own live feed -------------------
+    // THIS RUNS EVEN WITH NO LLM KEY. It used to live inside the
+    // `cfg.enabled && cfg.apiKey` branch, so a deployment without a provider
+    // key — the documented "zero dependency" mode — never made the request at
+    // all: the gate answer came from nothing, the arrival board was never
+    // read, and the traveller was told their gate does not exist. Live data is
+    // a property of the app, not of the model that words the reply.
+    //
+    // The session is the source of truth, but a session created before a
+    // ticket was scanned (or restored from disk) may not carry the flight yet.
+    // The ticket store is the backstop.
+    // The first message often carries the flight ("my flight is SV1125") and
+    // the engine has not run yet, so read it from the message too. Without
+    // this, turn 1 — the turn where the traveller asks for the gate — was the
+    // one turn that never consulted the board.
+    const flightNo = session.flight
+      || (ticket && ticket.flight)
+      || detectFlight(message);
+    // Dammam is the default: requiring the traveller to type "I am at Dammam"
+    // before any live data appears was the most common complaint.
+    // The airport is read from the message on turn 1 for the same reason the
+    // flight number is: the engine has not run yet. Without this, "I am at
+    // Riyadh" was looked up on Dammam's board — the wrong airport, silently.
+    const airportInMessage = detectAirportInMessage(message);
+    const defaultAirport = session.airport
+      || (ticket && String(ticket.airport || '').toLowerCase())
+      || airportInMessage
+      || 'dmm';
+    if (!session.airport && airportInMessage) session.airport = airportInMessage;
+    // Not at another airport, where Dammam's board would be the wrong board.
+    const airportCode = session.otherAirport ? null : defaultAirport;
+    if (!session.flight && flightNo) session.flight = flightNo;
+    if (!session.airport && airportCode) session.airport = airportCode;
+    // A gate question is a live question: look it up even if the engine has
+    // not yet stored the flight, as long as the message or the ticket has one.
+    const asksGate = gatemap.isGateQuestion(message);
+    const flightForLookup = flightNo
+      || (asksGate ? (session.flight || (ticket && ticket.flight) || null) : null);
+    if (flightForLookup && airportCode) {
+      try {
+        live = await status.findFlight(airportCode, flightForLookup);
+        if (live && live.ok) {
+          console.log('[status] grounded turn ' + turnNo + ' flight=' + flightForLookup +
+            ' airport=' + airportCode +
+            ' gate=' + (live.flight.gate || 'none') +
+            ' status=' + (live.flight.status || 'none') +
+            ' delay=' + (live.flight.delayMinutes || 0) + 'm' +
+            (live.gone ? ' GONE' : '') +
+            (live.stale ? ' STALE' : ''));
+          if (live.flight.gate) session.gate = live.flight.gate;
+          if (live.flight.terminal) session.terminal = live.flight.terminal;
+          if (live.gone) session.flightGone = true;
+          session.boardUnavailable = false;
+        } else {
+          // The board refused us (bot block / timeout / down). The engine has
+          // a different, honest reply for this than for "we never looked".
+          const code = live && live.code;
+          session.boardUnavailable = code === 'BOT_BLOCKED' || code === 'TIMEOUT' ||
+            code === 'NETWORK' || code === 'FEED_HTTP' || code === 'PROVIDER_DOWN';
+          // One line naming WHY, so a wrong answer is diagnosable from the log
+          // instead of needing a reproduction.
+          console.log('[status] no live data turn ' + turnNo + ' flight=' + flightForLookup +
+            ' airport=' + airportCode + ' code=' + code +
+            ' detail=' + (live && live.error));
+        }
+      } catch (err) {
+        console.log('[status] grounding failed turn ' + turnNo + ': ' + (err && err.message));
+        live = null;
+      }
+    }
+
+    // Seed the engine with what the live board just said. The engine still
+    // owns the wording and the flow; it just no longer writes the gate answer
+    // without the gate.
+    const seeded = Object.assign({}, session);
+    if (live && live.ok) {
+      if (live.flight.gate) seeded.gate = live.flight.gate;
+      if (live.flight.terminal) seeded.terminal = live.flight.terminal;
+      seeded.boardUnavailable = false;
+    } else if (live && BOARD_UNAVAILABLE.has(live.code)) {
+      // The board refused us (Cloudflare / timeout / down). The engine answers
+      // differently from "we never looked".
+      seeded.boardUnavailable = true;
+    }
+
     const result = generateReply({
       message,
       lang,
@@ -602,61 +721,22 @@ async function handle(req, res) {
       // an explicit choice is never overridden by script detection.
       langLocked: body.langLocked === true,
       profile,
-      session,
+      session: seeded,
       settings,
-      weather: weatherReport
+      weather: weatherReport,
+      // Facts the engine cannot know on its own: what this message said, and
+      // whether the board answered. Both only matter on a gate question.
+      gateFlight: detectFlight(message) || null,
+      boardUnavailable: !!(live && !live.ok && BOARD_UNAVAILABLE.has(live.code))
     });
 
     // --- who answers this turn? One log line, always. -----------------------
-    const turnNo = result.session.askedCount || 0;
+    turnNo = result.session.askedCount || 0;
     const cfg = llm.resolveConfig(settings);
     const stageKey = result.meta.stageKey || 'unknown';
     let aiMeta = { used: false, mode: 'rules', reason: 'llm-off' };
 
-    // Declared outside the block: the response meta reports it afterwards.
-    let live = null;
-    // undefined = not decided yet (rules-only turns decide after the block).
-    let mapCard;
-
     if (cfg.enabled && cfg.apiKey) {
-      const ticket = ticketStore.get(sessionId) || null;
-      const sessionStatus = session.status || null;
-
-      // --- ground the reply in the airport's own live feed ---------------
-      // The session is the source of truth, but a session created before a
-      // ticket was scanned (or restored from disk) may not carry the flight
-      // yet. The ticket store is the backstop, so a scanned ticket always
-      // enables the live lookup.
-      const flightNo = result.session.flight || (ticket && ticket.flight) || null;
-      // Dammam is the only airport with a live feed, so it is the default.
-      // Requiring the traveller to type "I am at Dammam" before any live data
-      // appears was the most common complaint: they had to say it twice
-      // before the agent would look anything up.
-      const defaultAirport = result.session.airport
-        || (ticket && String(ticket.airport || '').toLowerCase())
-        || 'dmm';
-      // Not at another airport, where Dammam's board would be the wrong board.
-      const airportCode = result.session.otherAirport ? null : defaultAirport;
-      if (!result.session.flight && flightNo) result.session.flight = flightNo;
-      if (!result.session.airport && airportCode) result.session.airport = airportCode;
-      if (flightNo && airportCode) {
-        try {
-          live = await status.findFlight(airportCode, flightNo);
-          if (live && live.ok) {
-            console.log('[status] grounded turn ' + turnNo + ' flight=' + flightNo +
-              ' gate=' + (live.flight.gate || 'none') +
-              ' delay=' + (live.flight.delayMinutes || 0) + 'm');
-            if (live.flight.gate) result.session.gate = live.flight.gate;
-            if (live.flight.terminal) result.session.terminal = live.flight.terminal;
-          } else {
-            console.log('[status] no live data turn ' + turnNo + ' flight=' + flightNo +
-              ' code=' + (live && live.code));
-          }
-        } catch (err) {
-          console.log('[status] grounding failed turn ' + turnNo + ': ' + (err && err.message));
-          live = null;
-        }
-      }
 
       // If we already know the boarding time, work out the countdown instead
       // of asking the traveller. Telling someone "you have 25 minutes" is the
@@ -763,11 +843,16 @@ async function handle(req, res) {
     }
 
     result.meta.ai = aiMeta;
+    // The client badge and the flight watch read this. It is sent on every
+    // turn now that grounding is independent of the LLM, and it says which
+    // airport the board came from so a Riyadh page never shows a Dammam gate.
     result.meta.live = live && live.ok ? {
+      airport: live.airport || null,
       gate: live.flight.gate || null,
       status: live.flight.status || null,
       delayMinutes: live.flight.delayMinutes || 0,
       remark: live.flight.remark || null,
+      gone: !!live.gone,
       stale: !!live.stale
     } : null;
 
